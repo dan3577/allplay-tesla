@@ -3,26 +3,50 @@
 #include "qtcar_inputs.h"
 #include "vehicle_link.h"
 #include "layout_policy.h"
+#include "expand_trace.h"
 #include "driver_alerts.h"
+#include "qtcar_fcw.h"
+#include "staged_update.h"
+#include "geofence_filter.h"
+#include "qtcar_wifi_resume.h"
+#include "update_prompt.h"
 #include <QtCore/QBasicTimer>
 #include <QtCore/QCoreApplication>
 #include <QtCore/QElapsedTimer>
+#include <QtCore/QEvent>
+#include <QtCore/QMetaType>
 #include <QtCore/QPointer>
 #include <QtCore/QSharedPointer>
 #include <QtCore/QSocketNotifier>
 #include <QtCore/QVariant>
+// Include before Xlib defines Bool, which would shadow QVariant::Bool.
+#include "qtcar_optional.h"
 #include <X11/Xatom.h>
 #include <X11/Xlib.h>
 #include "layout_preferences.h"
 #include "qtcar_touch.h"
 #include <cstdio>
+#include <cstring>
+#include <dlfcn.h>
 
+class VizClient : public QObject {
+public:
+    static VizClient *instance();
+    const unsigned char *data() const;
+};
+class Alert;
+class AlertList : public QObject {
+public:
+    static AlertList *instance();
+    Alert *findAlertByName(const QString &);
+};
 class AppLauncherInfo;
 class CenterDisplay : public DisplayView {
 public:
     enum DismissBehavior : int { Standard = 7 };
     void addLauncherToBars(QSharedPointer<AppLauncherInfo>);
     void maximizeAppWindow(const QString &, bool);
+    bool isControlsPanelOpen();
 };
 class AppView;
 class AppViewManagerCoriander {
@@ -59,6 +83,7 @@ public:
     bool voiceCardsVisible();
 };
 extern CenterDisplay *theCenterDisplay;
+extern DisplayView *theStatusBar;
 extern AppViewManagerCoriander *theAppViewManager;
 
 // Same read-only display value used by the QEMU adapter. No gear requests.
@@ -67,7 +92,10 @@ template<class T> class TypedDataValue {
 public:
     QVariant variant() const;
 };
-extern TypedDataValue<ShiftStateDataValueDataHolder> VAPI_shiftState;
+// The host object is a QObject-derived ShiftStateDataValue. Declaring the
+// global as the empty method-only ABI view can fold its identity check away.
+class ShiftStateDataValue;
+extern ShiftStateDataValue VAPI_shiftState;
 namespace VehicleUtils {
     bool isGearValid();
     bool isGearReverse();
@@ -78,24 +106,53 @@ using namespace allplay;
 constexpr char blindSpotShowing[] = "GUI_blindspotCameraShowing";
 constexpr char parkAssistActive[] = "GUI_parkAssistActive";
 
+const char *providerName(const void *symbol) {
+    Dl_info info{};
+    if (!dladdr(symbol, &info) || !info.dli_fname) return "unknown";
+    const char *slash = std::strrchr(info.dli_fname, '/');
+    return slash ? slash + 1 : info.dli_fname;
+}
+
 int integerValue(const char *key) {
     const auto value = readQtCarValue(key);
     if (value.userType() == qMetaTypeId<bool>()) return int(value.toBool());
     return value.userType() == qMetaTypeId<int>() ? value.toInt() : -1;
 }
 
-Gear currentGear() {
-    if (!VehicleUtils::isGearValid()) return Gear::Unknown;
-    if (VehicleUtils::isGearReverse()) return Gear::Reverse;
+int booleanFlag(const char *key) {
+    const QVariant value = readQtCarValue(key);
+    return value.userType() == qMetaTypeId<bool>() ? int(value.toBool()) : -1;
+}
+
+Gear currentGear(GearReadInfo &info) {
+    // Keep the host checks short-circuited. Diagnostics must not query a
+    // second source when the host has already decided the result.
+    if (!VehicleUtils::isGearValid()) {
+        info = {GearPath::ValidityRejected};
+        return Gear::Unknown;
+    }
+    if (VehicleUtils::isGearReverse()) {
+        info = {GearPath::ReverseHelper};
+        return Gear::Reverse;
+    }
+    // Use the same method-only view as qtcar_values.cpp at the call site.
+    using ShiftView = TypedDataValue<ShiftStateDataValueDataHolder>;
+    const QVariant shift = reinterpret_cast<const ShiftView *>(&VAPI_shiftState)->variant();
+    info = {GearPath::Mapped, shift.userType(), shift.isNull()};
     bool ok = false;
-    const int value = VAPI_shiftState.variant().toInt(&ok);
-    if (!ok) return Gear::Unknown;
+    const int value = shift.toInt(&ok);
+    if (!ok) {
+        info.path = shift.isValid() ? GearPath::ConversionFailed : GearPath::InvalidVariant;
+        return Gear::Unknown;
+    }
     switch (value) {
     case 1: return Gear::Park;
     case 2: return Gear::Reverse;
     case 3: return Gear::Neutral;
     case 4: return Gear::Drive;
-    default: return Gear::Unknown;
+    default:
+        info.path = GearPath::UnmappedCode;
+        return Gear::Unknown;
     }
 }
 
@@ -106,28 +163,47 @@ class LayoutController final : public QObject {
     DisplayView *contentView = nullptr;
     QPointer<QObject> camera;
     QList<QPointer<QObject>> blockers;
+    UpdatePromptSuppression updateSuppression;
+    StagedUpdateFilter stagedUpdate;
+    GeofenceFilter geofence;
+    WifiResumeFilter wifiResume;
+    QPointer<QObject> updatePrompt, hiddenPrompt, updateButton;
+    bool updateButtonHidden = false;
+    bool inspectPopups = false;
+    qint64 nextUpdateCheck = 0;
     bool watchingCamera = false, cameraVisible = false;
     long long cameraLastActive = 0;
     // Native maximize hides the status row in Park. Both gears use only
     // the space between the host's status bar and bottom dock.
     bool presented = false, recheckLayers = false;
     QPointer<QObject> cluster, cards, cardLayer, cardBelow, cardAbove;
+    QPointer<QObject> clusterNotifications;
+    QPointer<VizClient> viz;
+    QPointer<AlertList> alerts;
+    const QString collisionEvent = QString::fromLatin1("APP_w260_collisionWarningEvent");
+    unsigned lastCollisionSources = 0;
+    qint64 nextNotificationCheck = 0;
+    driver_alerts::Mask pendingWarnings = 0;
     QRect cardFrame;
     QSize restoreSize;
     LayoutPolicy policy;
+    ExpandTrace expandTrace{QMetaType::typeName};
     const VehicleLink &inputs;
     GearStripTimeout gearStrip;
     QtCarTouch touch;
-    bool hadForeground = false;
+    bool hadForeground = false, coveredExpand = false;
     QElapsedTimer clock;
     static constexpr int launcherCheckMs = 5000;
     qint64 nextLauncherCheck = launcherCheckMs;
     QBasicTimer refresh;
+    int layoutTimerId = 0;
     QSocketNotifier *requestNotifier = nullptr;
     bool requestPending = false, preferencesChanged = false;
     bool applying = false, refreshAfterApply = false;
     Display *d = nullptr;
-    Atom request, layout, lastLayout, restoreSettings;
+    Atom request, layout, lastLayout, restoreSettings, fixedSizeSetting;
+    Atom otaSwitch, otaStatus, geofenceSwitch, viewerSelection;
+    unsigned long lastOtaStatus[5] = {~0UL};
     QSize publishedSize;
     unsigned publishedFlags = 0;
     unsigned assistReturn = 0;
@@ -146,7 +222,9 @@ class LayoutController final : public QObject {
     void readPreferences() {
         preferencesChanged = false;
         const auto settings = allplay_read_restore(d, restoreSettings);
-        policy.configureRestore(settings.enabled, settings.seconds);
+        const bool fixed = allplay_read_fixed_size(d, fixedSizeSetting);
+        policy.configureRestore(settings.enabled, settings.seconds, fixed);
+        if (fixed) pendingWarnings = 0;
     }
 
     // The X server outlives a QtCar restart. Keep the last width separate
@@ -195,7 +273,9 @@ class LayoutController final : public QObject {
         };
         auto info = AppLauncherInfo::makeApp(view, CenterDisplay::Standard);
         if (info.isNull() || !stillCurrent()) return;
+#ifndef ALLPLAY_QTCAR_2026_2_11
         info->setIconFilepath(QString::fromLatin1("/usr/tesla/UI/apps/AllPlayView/allplay.png"));
+#endif
         if (!stillCurrent() || !bar->getLauncherInfo(name).isNull()) return;
         theCenterDisplay->addLauncherToBars(info);
         if (!stillCurrent()) return;
@@ -214,6 +294,222 @@ class LayoutController final : public QObject {
         std::fputs("AllPlay: restored missing launcher entry\n", stderr);
     }
 
+    static bool hasUpdateIcon(QObject *button, QObject *source) {
+        if (!button || !button->inherits("ButtonView") || !source) return false;
+        for (auto *child : button->children()) {
+            if (!child->inherits("StatusIcon")) continue;
+            auto *icon = reinterpret_cast<DisplayView *>(child);
+            if (icon->parentView() == reinterpret_cast<DisplayView *>(button) &&
+                icon->valueSource() == reinterpret_cast<DataValue *>(source))
+                return true;
+        }
+        return false;
+    }
+
+    QObject *findUpdateButton() {
+        // Search the live status bar first. The controls drawer has a
+        // separate update entry which must stay usable.
+        auto *bar = theStatusBar ? theStatusBar : theCenterDisplay;
+        auto *near = bar->getSubViewByUIMarkupName(QString::fromLatin1("StatusBarNearLayout"), true);
+        auto *parent = near ? near : bar;
+        auto *view = parent->getSubViewByUIMarkupName(
+            QString::fromLatin1("ScheduleStatusBarItem"), true);
+        auto *button = reinterpret_cast<QObject *>(view);
+        if (near && button && button->inherits("ButtonView") && view->parentView() == near)
+            return button;
+        auto *source = findQtCarValue(update_prompt::statusIcon);
+        if (hasUpdateIcon(button, source)) return button;
+        // The status item can be added before QtCar assigns its view name.
+        if (near)
+            for (auto *child : reinterpret_cast<QObject *>(near)->children())
+                if (hasUpdateIcon(child, source)) return child;
+        return nullptr;
+    }
+
+    void syncUpdateButton(int icon, bool hide) {
+        if (updateButton && theStatusBar && !nativeView(updateButton)->isChildOf(theStatusBar)) {
+            QObject::disconnect(updateButton, nullptr, this, nullptr);
+            updateButton = nullptr;
+        }
+        if (!updateButton) {
+            updateButtonHidden = false;
+            if (!hide) return;
+            updateButton = findUpdateButton();
+            if (!updateButton) return;
+            observe(updateButton, "visibleFlagChanged(DisplayView*)", 9);
+        }
+        auto *button = nativeView(updateButton);
+        if (hide) {
+            // Check the local visibility bit even while the bar is offscreen.
+            if (!button->isVisible(button)) return;
+            updateButtonHidden = true;
+            button->show(false);
+        } else if (updateButtonHidden) {
+            updateButtonHidden = false;
+            // Mirror the host's current visibility rule, not the old icon.
+            if (icon <= 0) return;
+#ifdef ALLPLAY_QTCAR_2026_2_11
+            if (qtcar_optional::readBool(center.data(), "isControlsPanelOpen()",
+                                         "controlsPanelOpen").value_or(false)) return;
+            if (!updateButton || nativeView(updateButton) != button) return;
+#else
+            if (theCenterDisplay->isControlsPanelOpen()) return;
+#endif
+            if (!button->isVisible(button)) button->show(true);
+        }
+    }
+
+    bool viewerBlocksUpdates() const {
+        unsigned long report[3];
+        return allplay_read_cardinals(d, otaSwitch, report, 3) && report[1] == 1 &&
+               update_prompt::freshViewer(report, XGetSelectionOwner(d, viewerSelection),
+                                          allplay_boot_seconds());
+    }
+
+    bool geofenceEnabled() const {
+        unsigned long enabled = 0;
+        return allplay_read_cardinals(d, geofenceSwitch, &enabled, 1) && enabled == 1;
+    }
+
+    int updateSource() const {
+#ifdef ALLPLAY_QTCAR_2026_2_11
+        // Only the viewer owns the settings snapshot on this host.
+        return viewerBlocksUpdates() ? ALLPLAY_OTA_VIEWER : ALLPLAY_OTA_UNKNOWN;
+#else
+        return update_prompt::switchSource([this] { return viewerBlocksUpdates(); });
+#endif
+    }
+
+    static bool isScheduler(QObject *popup) {
+        if (!popup || !update_prompt::matches(popup->metaObject()->className())) return false;
+        auto *view = reinterpret_cast<DisplayView *>(popup);
+        return view->getSubViewByUIMarkupName(QString::fromLatin1("InstallNowButton"), true) &&
+               view->getSubViewByUIMarkupName(QString::fromLatin1("ScheduleButton"), true) &&
+               popup->metaObject()->indexOfSlot("dismiss()") >= 0;
+    }
+
+    void watchUpdatePrompt(QObject *popup) {
+        const auto *type = popup->metaObject()->className();
+        if (std::strcmp(type, "PopupView") && !update_prompt::matches(type)) return;
+        const auto direct = Qt::ConnectionType(Qt::DirectConnection | Qt::UniqueConnection);
+        observe(popup, "viewNameChanged(DisplayView*,QString)", 10, direct);
+        observe(popup, "visibleFlagChanged(DisplayView*)", 10, direct);
+        // A reused popup might already have its final name and children.
+        if (update_prompt::matches(type)) hideSchedulerBeforePaint(popup);
+    }
+
+    // popupWillShow runs in the base constructor. UIML assigns the instance
+    // name after creating both buttons, before layout and the first paint.
+    void hideSchedulerBeforePaint(QObject *popup) {
+        if (!d || !window || !center || center.data() != reinterpret_cast<QObject *>(theCenterDisplay) ||
+            !isScheduler(popup) || (hiddenPrompt && hiddenPrompt != popup)) return;
+        auto *view = reinterpret_cast<DisplayView *>(popup);
+        if (!view->isVisible(view) || !reinterpret_cast<PopupView *>(popup)->isPopupActive() ||
+            !update_prompt::suppression(updateSource(), -1, booleanFlag(update_prompt::mandatory),
+                                        booleanFlag).prompt) return;
+        updatePrompt = popup;
+        if (hiddenPrompt != popup) {
+            hiddenPrompt = popup;
+            // QtCar registers its dismissal callback after template creation.
+            // Unwind the modal stack on the next turn, ahead of normal redraws.
+            QCoreApplication::postEvent(this, new QEvent(QEvent::User), Qt::HighEventPriority);
+        }
+        view->show(false);
+    }
+
+    void restoreHiddenPrompt() {
+        auto *popup = hiddenPrompt.data();
+        hiddenPrompt = nullptr;
+        if (popup && reinterpret_cast<PopupView *>(popup)->isPopupActive())
+            reinterpret_cast<DisplayView *>(popup)->show(true);
+    }
+
+    void customEvent(QEvent *event) override {
+        if (event->type() == QEvent::User && hiddenPrompt && window && !applying &&
+            !QCoreApplication::closingDown()) {
+            nextUpdateCheck = 0;
+            checkUpdatePrompt();
+        }
+    }
+
+    void reportUpdateStatus(int source, int icon, int required, update_prompt::Suppression suppress) {
+        unsigned long button = ALLPLAY_OTA_NATIVE;
+        if (suppress.status) {
+            auto *view = nativeView(updateButton);
+            button = !view ? ALLPLAY_OTA_MISSING :
+                     view->isVisible(view) ? ALLPLAY_OTA_VISIBLE : ALLPLAY_OTA_HIDDEN;
+        }
+        unsigned long report[] = {unsigned(source), unsigned(icon), unsigned(required),
+                                  button, suppress.prompt};
+        if (!std::memcmp(report, lastOtaStatus, sizeof report)) return;
+        std::memcpy(lastOtaStatus, report, sizeof report);
+        XChangeProperty(d, DefaultRootWindow(d), otaStatus, XA_CARDINAL, 32, PropModeReplace,
+                        reinterpret_cast<unsigned char *>(report), 5);
+        XFlush(d);
+    }
+
+    void checkUpdatePrompt() {
+        const auto now = clock.elapsed();
+        if (now < nextUpdateCheck || !center ||
+            center.data() != reinterpret_cast<QObject *>(theCenterDisplay)) return;
+        nextUpdateCheck = now + 250;
+        // Fallback for hosts without a name signal or with late-created buttons.
+        if (inspectPopups && !hiddenPrompt) {
+            inspectPopups = false;
+            for (const auto &entry : blockers)
+                if (entry && update_prompt::matches(entry->metaObject()->className()))
+                    updatePrompt = entry;
+        }
+        const int source = updateSource();
+        int icon = integerValue(update_prompt::statusIcon);
+        // Match ScheduleStatusBarItem::getIcon when the host has not yet
+        // published its derived index. An explicit no-icon (0) wins.
+        if (icon < 0 && booleanFlag(update_prompt::available) == 1) {
+            const int scheduled = booleanFlag(update_prompt::scheduled);
+            if (scheduled >= 0) icon = 1 + scheduled;
+        }
+        const int required = booleanFlag(update_prompt::mandatory);
+        const auto suppress = update_prompt::suppression(source, icon, required, booleanFlag);
+        QPointer<QObject> guard(this);
+        // Some hosts report all appointments through Scheduled alone.
+        const bool separateAutoSchedule = suppress.prompt && findQtCarValue(update_prompt::autoScheduled);
+        // A rescan can reset the reminder flag. Apply its policy afterwards.
+        stagedUpdate.sync(update_prompt::filterStaged(suppress, booleanFlag, separateAutoSchedule));
+        if (!guard || !center || center.data() != reinterpret_cast<QObject *>(theCenterDisplay)) return;
+        geofence.sync(geofenceEnabled());
+        // QtCar checks this flag before creating the automatic reminder.
+        updateSuppression.sync(suppress.prompt);
+        if (!guard || !center || center.data() != reinterpret_cast<QObject *>(theCenterDisplay)) return;
+        syncUpdateButton(icon, suppress.status);
+        if (!guard || !center) return;
+        reportUpdateStatus(source, icon, required, suppress);
+        if (!updatePrompt) return;
+
+        // A scheduler can already be open or be requested directly.
+        auto *popup = updatePrompt.data();
+        auto *view = nativeView(updatePrompt);
+        if (!view->parentView() || !reinterpret_cast<PopupView *>(popup)->isPopupActive()) {
+            hiddenPrompt = nullptr;
+            return;
+        }
+        if (!blockers.contains(popup)) blockers.append(popup);
+        if (!suppress.prompt || !isScheduler(popup)) {
+            restoreHiddenPrompt();
+            return;
+        }
+        updatePrompt = nullptr;
+        const bool invoked = QMetaObject::invokeMethod(popup, "dismiss", Qt::DirectConnection);
+        if (!guard) return;
+        // A slot can decline dismissal. Never leave an invisible modal dialog.
+        if (hiddenPrompt == popup && reinterpret_cast<PopupView *>(popup)->isPopupActive()) {
+            QObject::disconnect(popup, nullptr, this, nullptr);
+            restoreHiddenPrompt();
+            return;
+        }
+        if (hiddenPrompt == popup) hiddenPrompt = nullptr;
+        if (invoked) std::fputs("AllPlay: dismissed software update scheduler\n", stderr);
+    }
+
     bool bind() {
         // LoadPlugin precedes addAppView. Wait for the registered instance,
         // without attempting to discover or register the app again.
@@ -227,25 +523,75 @@ class LayoutController final : public QObject {
             deleteLater();
             return false;
         }
+        // An update may already be on screen when AllPlayView loads.
+        for (const char *id : {"SoftwareUpdateScheduler", "SoftwareUpdateSchedulerPopup"}) {
+            auto *existing = reinterpret_cast<QObject *>(theCenterDisplay->getSubViewByUIMarkupName(
+                QString::fromLatin1(id), true));
+            if (existing && update_prompt::matches(existing->metaObject()->className())) {
+                updatePrompt = existing;
+                break;
+            }
+        }
+        for (const char *key : {UpdatePromptSuppression::key, update_prompt::scheduled,
+                                update_prompt::mandatory, update_prompt::available,
+                                update_prompt::autoScheduled, update_prompt::installing,
+                                update_prompt::gatewayInstalling,
+                                update_prompt::mapUpdate, update_prompt::gameUpdate}) {
+            auto *value = findQtCarValue(key);
+            if (value && value->inherits("BoolDataValue"))
+                observe(value, "boolValueChanged(BoolDataValue*)", 9, Qt::AutoConnection);
+        }
+        auto *icon = findQtCarValue(update_prompt::statusIcon);
+        if (icon && icon->inherits("IntDataValue"))
+            observe(icon, "intValueChanged(IntDataValue*)", 9, Qt::AutoConnection);
         request = XInternAtom(d, ALLPLAY_REQUEST_ATOM, False);
         layout = XInternAtom(d, ALLPLAY_LAYOUT_ATOM, False);
+        otaSwitch = XInternAtom(d, ALLPLAY_OTA_ATOM, False);
+        otaStatus = XInternAtom(d, ALLPLAY_OTA_STATUS_ATOM, False);
+        geofenceSwitch = XInternAtom(d, ALLPLAY_GEOFENCE_ATOM, False);
+        viewerSelection = XInternAtom(d, ALLPLAY_TOUCH_ATOM, False);
         lastLayout = XInternAtom(d, ALLPLAY_LAST_LAYOUT_ATOM, False);
         restoreSettings = XInternAtom(d, ALLPLAY_RESTORE_ATOM, False);
+        fixedSizeSetting = XInternAtom(d, ALLPLAY_FIXED_SIZE_ATOM, False);
         XSelectInput(d, DefaultRootWindow(d), PropertyChangeMask);
         readPreferences();
         unsigned long saved;
         if (allplay_read_cardinals(d, lastLayout, &saved, 1) &&
             (saved == unsigned(Layout::Right) || saved == unsigned(Layout::Full)))
             policy.resumeLayout(Layout(saved));
-        XDeleteProperty(d, DefaultRootWindow(d), request);
+        // The viewer can already have queued a request during registration.
+        // Consume it in the first layout pass, using the normal policy gates.
         requestNotifier = new QSocketNotifier(ConnectionNumber(d), QSocketNotifier::Read, this);
         if (!observe(requestNotifier, "activated(int)", 6)) {
             delete requestNotifier;
             requestNotifier = nullptr;
             std::fputs("AllPlay: layout requests using timer fallback\n", stderr);
         }
-        const bool observed = observe(view, "appStateChanged(State)", 2);
-        std::fprintf(stderr, "AllPlay: layout controller ready, window signals=%d\n", observed);
+        // Only listen to the same object used by currentGear(). The signal
+        // schedules an ordinary layout pass, never supplies a gear or a grant.
+        const char *origin = nullptr;
+        auto *found = findQtCarValue("VAPI_shiftState", &origin);
+        const auto shift = qtcar_optional::checkShiftSource(found, &VAPI_shiftState);
+        const auto subscriptions = qtcar_optional::watchLayout(view, shift.object,
+            [this](QObject *source, const char *signature) {
+                return tryObserve(source, signature, 2, Qt::AutoConnection);
+            });
+        std::fprintf(stderr, "AllPlay: layout controller ready, window signals=%d "
+                     "visibility=%s permissionSignal=%d shiftSignal=%s\n",
+                     int(subscriptions.visibility != nullptr),
+                     subscriptions.visibility ? subscriptions.visibility : "poll",
+                     int(subscriptions.permission), subscriptions.shift ? subscriptions.shift : "poll");
+        // One startup record, only object and connection metadata. Do not
+        // sample a value or call the validity helper for this diagnostic.
+        std::fprintf(stderr, "[AllPlayShift] shiftLookup=%s shiftAddress=%s shiftType=%s "
+                     "shiftConnect=%s generic=%s typed=%s qtClass=%.64s "
+                     "shiftProvider=%.64s validityProvider=%.64s\n",
+                     origin, shift.address, shift.type,
+                     qtcar_optional::signalStatus(subscriptions.shiftConnection()),
+                     qtcar_optional::signalStatus(subscriptions.generic),
+                     qtcar_optional::signalStatus(subscriptions.typed), shift.className,
+                     providerName(&VAPI_shiftState),
+                     providerName(reinterpret_cast<const void *>(&VehicleUtils::isGearValid)));
         // Both side cameras use BlindSpotOverlayView, outside the popup
         // stack. Observe actual visibility, including changes of side.
         auto *showing = findQtCarValue(blindSpotShowing);
@@ -256,19 +602,29 @@ class LayoutController final : public QObject {
         // settings can remain on even when no distance warning is visible.
         auto *assist = findQtCarValue(parkAssistActive);
         const bool watchingAssist = assist && observe(assist, "boolValueChanged(BoolDataValue*)",
-                                                       2, Qt::AutoConnection);
+                                                       11, Qt::AutoConnection);
         std::fprintf(stderr, "AllPlay: park assist signal=%d\n", watchingAssist);
         // Both the GUI booleans and vehicle enums emit the base signal.
         // Coalesce on the Qt thread and keep the 100 ms poll as fallback.
         unsigned watched = 0;
         for (const char *key : driver_alerts::watched) {
             auto *value = findQtCarValue(key);
-            if (value && observe(value, "valueChanged(DataValue*)", 2, Qt::AutoConnection))
+            if (value && observe(value, "valueChanged(DataValue*)", 11, Qt::AutoConnection))
                 ++watched;
             else
                 std::fprintf(stderr, "AllPlay: polling driver alert %s\n", key);
         }
         std::fprintf(stderr, "AllPlay: driver alert signals=%u\n", watched);
+        // Read the scene before it is turned into a cluster notification.
+        // The active alert list can also carry an FCW without a DAS sample.
+        viz = VizClient::instance();
+        alerts = AlertList::instance();
+        if (viz && viz->thread() != thread()) viz = nullptr;
+        if (alerts && alerts->thread() != thread()) alerts = nullptr;
+        const bool visual = viz && observe(viz, "drivableSpaceFcwActiveChanged()", 11, Qt::AutoConnection);
+        const bool added = alerts && observe(alerts, "alertListNewAlert(Alert*)", 11, Qt::AutoConnection);
+        const bool cleared = alerts && observe(alerts, "alertListClearedAlert()", 11, Qt::AutoConnection);
+        std::fprintf(stderr, "AllPlay: FCW signals visual=%d added=%d cleared=%d\n", visual, added, cleared);
         for (const char *key : qtcar_display::watched) {
             auto *value = findQtCarValue(key);
             if (!value || !observe(value, "valueChanged(DataValue*)", 2, Qt::AutoConnection))
@@ -290,15 +646,39 @@ class LayoutController final : public QObject {
         return true;
     }
 
-    // Qt 4 direct connections by method index, as in the 6.5 adapter.
-    bool observe(QObject *obj, const char *signal, int slot,
-                 Qt::ConnectionType connection = Qt::DirectConnection) {
-        int index = obj->metaObject()->indexOfSignal(signal);
-        return index >= 0 && QMetaObject::connect(obj, index, this,
+    // Resolve each signal on the live Qt 4 object at bind time.
+    qtcar_optional::SignalAttempt tryObserve(QObject *obj, const char *signal, int slot,
+                                             Qt::ConnectionType connection) {
+        using qtcar_optional::SignalAttempt;
+        const int index = obj->metaObject()->indexOfSignal(signal);
+        if (index < 0) return SignalAttempt::Missing;
+        const bool connected = QMetaObject::connect(obj, index, this,
             QObject::staticMetaObject.methodCount() + slot, connection, nullptr);
+        return connected ? SignalAttempt::Connected : SignalAttempt::Rejected;
     }
 
-    WindowState state() const {
+    bool observe(QObject *obj, const char *signal, int slot,
+                 Qt::ConnectionType connection = Qt::DirectConnection) {
+        return tryObserve(obj, signal, slot, connection) == qtcar_optional::SignalAttempt::Connected;
+    }
+
+    driver_alerts::Mask currentWarnings() {
+        auto warnings = driver_alerts::active(integerValue);
+        if (readQtCarValue(parkAssistActive).toBool()) warnings |= driver_alerts::ParkAssist;
+        const bool das = warnings & driver_alerts::ForwardCollision;
+        const bool visual = viz && visualCollisionActive(viz->data());
+        const bool event = alerts && alerts->findAlertByName(collisionEvent);
+        const bool notice = hasCollisionNotification(clusterNotifications);
+        const unsigned sources = das | (visual << 1) | (event << 2) | (notice << 3);
+        if (sources != lastCollisionSources) {
+            lastCollisionSources = sources;
+            std::fprintf(stderr, "[AllPlayFCW] das=%d visual=%d app_w260=%d notice=%d\n",
+                         das, visual, event, notice);
+        }
+        return driver_alerts::withCollisionSources(warnings, visual, event, notice);
+    }
+
+    WindowState state() {
         WindowState s;
         auto *active = theAppViewManager->activeApp();
         s.active = active && active == theAppViewManager->appByName(name);
@@ -309,13 +689,24 @@ class LayoutController final : public QObject {
         s.covered = s.screen == ScreenState::Inactive || !blockers.isEmpty() ||
             (launcher && reinterpret_cast<AppLauncher *>(launcher.data())->isOpen());
         s.allowed = appWindow()->appIsAllowed();
-        s.parkAssist = readQtCarValue(parkAssistActive).toBool();
-        s.driverAlert = driver_alerts::active(integerValue);
+        s.warnings = currentWarnings();
         // The center display decides whether to accept a native request.
         // Reflect only the width actually granted to the content view.
         s.wide = contentSize().width() > 1180;
         s.presented = presented;
-        s.gear = currentGear();
+        s.gear = currentGear(s.gearRead);
+        // A remote-debug host can have no valid gear report. Treat unknown as
+        // Park only for the active, allowed app, and only when no earlier
+        // blocker (reversing, camera, overlay or permission) has fired.
+        // Parking assist and driver alerts are still checked afterwards.
+        if (s.gear == Gear::Unknown && s.active && s.allowed) {
+            ExpandBlock firstBlock;
+            policy.flags(s, &firstBlock);
+            if (firstBlock == ExpandBlock::GearUnknown) {
+                s.gear = Gear::Park;
+                s.assumedPark = true;
+            }
+        }
         return s;
     }
 
@@ -368,7 +759,14 @@ class LayoutController final : public QObject {
 
     bool voiceCardShowing() const {
         auto *stack = reinterpret_cast<PrimaryCardContainer *>(cards.data());
+#ifdef ALLPLAY_QTCAR_2026_2_11
+        const auto visible = qtcar_optional::readBool(cards.data(), "voiceCardsVisible()",
+                                                      "voiceCardsVisible");
+        if (!cards || nativeView(cards) != stack) return false;
+        if (visible.value_or(false)) return true;
+#else
         if (stack->voiceCardsVisible()) return true;
+#endif
         // didHide clears the logical flag before the slide-out finishes.
         for (auto *child : cards->children()) {
             if (!isVoiceCard(child)) continue;
@@ -506,7 +904,11 @@ class LayoutController final : public QObject {
             XEvent ev;
             XNextEvent(d, &ev);
             if (ev.type != PropertyNotify || ev.xproperty.window != DefaultRootWindow(d)) continue;
-            if (ev.xproperty.atom == restoreSettings) preferencesChanged = true;
+            if (ev.xproperty.atom == restoreSettings || ev.xproperty.atom == fixedSizeSetting)
+                preferencesChanged = true;
+            if (ev.xproperty.atom == otaStatus && ev.xproperty.state == PropertyDelete)
+                lastOtaStatus[0] = ~0UL; // Republish for a replacement viewer.
+            if (ev.xproperty.atom == geofenceSwitch) nextUpdateCheck = 0;
             if (ev.xproperty.atom == request && ev.xproperty.state == PropertyNewValue)
                 requestPending = true;
         }
@@ -518,6 +920,7 @@ class LayoutController final : public QObject {
         if (id == 0 && args && args[1] && window && theAppViewManager) {
             auto *popup = reinterpret_cast<QObject *>(*static_cast<PopupView **>(args[1]));
             touch.cancel();
+            coveredExpand = false;
             if (popup && (popup->inherits("CameraPopup") || popup->inherits("CameraPopupV2"))) {
                 if (camera != popup) {
                     if (camera) QObject::disconnect(camera, nullptr, this, nullptr);
@@ -530,8 +933,12 @@ class LayoutController final : public QObject {
                 watchingCamera = true;
                 policy.cameraShown(state(), clock.elapsed());
                 refreshSoon();
-            } else if (popup && !blockers.contains(popup)) {
-                blockers.append(popup);
+            } else if (popup) {
+                if (!blockers.contains(popup)) blockers.append(popup);
+                inspectPopups = true;
+                nextUpdateCheck = 0;
+                refreshSoon();
+                watchUpdatePrompt(popup);
             }
         } else if (id == 1 && sender() == camera.data()) {
             dismissCamera();
@@ -539,7 +946,10 @@ class LayoutController final : public QObject {
         } else if (id == 2) {
             refreshSoon();
         } else if (id == 3 || id == 4) {
-            if (!watchingCamera && blockers.isEmpty()) touch.update(content(), id == 3);
+            // QtCar only supplies contacts owned by this view. If a popup
+            // leaves the toolbar exposed, allow only its expand action.
+            if (!watchingCamera && (blockers.isEmpty() || coveredExpand))
+                touch.update(content(), id == 3, coveredExpand);
         } else if (id == 5) {
             touch.cancel();
         } else if (id == 6) {
@@ -551,28 +961,49 @@ class LayoutController final : public QObject {
             refreshSoon();
         } else if (id == 8) {
             if (presented) refreshSoon();
+        } else if (id == 9) {
+            updateSuppression.flagChanged(sender());
+            nextUpdateCheck = 0;
+            refreshSoon();
+        } else if (id == 10) {
+            hideSchedulerBeforePaint(sender());
+        } else if (id == 11) {
+            // Remember short pulses and clears even when Qt coalesces two
+            // changes into one layout pass. Never resize inside the signal.
+            pendingWarnings |= policy.observeWarnings(currentWarnings());
+            refreshSoon();
         }
-        return id - 9;
+        return id - 12;
     }
 
-    QList<unsigned> takeRequests() {
+    QList<unsigned> takeRequests(bool poll) {
         QList<unsigned> actions;
         drainNotifications();
-        if (!requestPending) return actions;
+        // A connected notifier does not guarantee delivery. Also read the
+        // property on each 100 ms tick, but not on every queued UI refresh.
+        if (!requestPending && !poll) return actions;
+        const bool notified = requestPending;
         requestPending = false;
         Atom type;
         int format;
         unsigned long count, extra;
         unsigned char *data = nullptr;
-        // Several toolbar requests can arrive in one timer tick.
+        // Read and delete in one X request. A late notification for the
+        // same batch will find an empty property and cannot replay it.
         if (XGetWindowProperty(d, DefaultRootWindow(d), request, 0, 8, True, XA_CARDINAL,
                 &type, &format, &count, &extra, &data) == Success && data) {
             if (type == XA_CARDINAL && format == 32 && !extra) {
                 const auto *values = reinterpret_cast<unsigned long *>(data);
-                for (unsigned long i = 0; i < count; ++i) actions.append(unsigned(values[i]));
-            } else XDeleteProperty(d, DefaultRootWindow(d), request);
+                for (unsigned long i = 0; i < count; ++i) {
+                    if (values[i] == ALLPLAY_EXPAND || values[i] == ALLPLAY_SHRINK)
+                        actions.append(unsigned(values[i]));
+                }
+            } else if (type != None) XDeleteProperty(d, DefaultRootWindow(d), request);
         }
         if (data) XFree(data);
+        if (!actions.isEmpty())
+            std::fprintf(stderr, "[AllPlayRequest] source=%s count=%d\n",
+                         notified ? "notify" : "poll", int(actions.size()));
         return actions;
     }
 
@@ -613,24 +1044,28 @@ class LayoutController final : public QObject {
         // outer AppWindow, or report a requested size before layout completes.
         QSize size = contentSize();
         // While presenting, wait until setFrame has reached the content view.
-        if (presented && size.width() <= 1180) return;
-        unsigned flags = policy.flags(s);
+        const bool waiting = presented && size.width() <= 1180;
+        ExpandBlock block;
         // QtCar needs the actual X11 size transition to bind a fresh layer
-        // on re-open. Retain only the phone layout, not the window size.
-        if ((publishedSize == QSize(1920, 1040) || (publishedFlags & ALLPLAY_KEEP_WIDE_VIDEO)) &&
-            policy.keepFullSurface(s))
-            flags = ALLPLAY_CONTROLS | ALLPLAY_KEEP_WIDE_VIDEO;
+        // on re-open. Retaining the phone layout must not reset the toolbar.
+        const bool wideVideo = publishedSize == QSize(1920, 1040) ||
+                               (publishedFlags & ALLPLAY_KEEP_WIDE_VIDEO);
+        unsigned flags = policy.flags(s, &block, wideVideo);
         if (touch.enabled()) flags |= ALLPLAY_MULTITOUCH;
         flags |= assistReturn;
-        if (size.width() < 1180 || size.width() > 1920 ||
-            size.height() < 840 || size.height() > 1200 ||
-            (size == publishedSize && flags == publishedFlags)) return;
+        const bool invalid = size.width() < 1180 || size.width() > 1920 ||
+                             size.height() < 840 || size.height() > 1200;
+        coveredExpand = s.covered && !waiting && !invalid && (flags & ALLPLAY_CAN_EXPAND);
+        if (s.covered && !coveredExpand) touch.cancel();
+        const bool send = !waiting && !invalid && (size != publishedSize || flags != publishedFlags);
+        expandTrace.record(s, block, flags, publishedFlags, waiting, invalid, send, clock.elapsed());
+        if (!send) return;
         std::fprintf(stderr, "AllPlay: layout %dx%d flags=%u\n",
                      size.width(), size.height(), flags);
         traceLayer("publish", false);
         std::fprintf(stderr, "[AllPlayLayer] layout=%dx%d previous=%dx%d assist=%d driver_alert=%d active=%d "
                      "allowed=%d settled=%d covered=%d camera=%d\n", size.width(), size.height(),
-                     publishedSize.width(), publishedSize.height(), int(s.parkAssist), int(s.driverAlert), int(s.active),
+                     publishedSize.width(), publishedSize.height(), int(s.parkAssist()), int(s.driverAlert()), int(s.active),
                      int(s.allowed), int(s.settled), int(s.covered), int(watchingCamera));
         unsigned long values[] = {unsigned(size.width()), unsigned(size.height()), flags};
         XChangeProperty(d, DefaultRootWindow(d), layout, XA_CARDINAL, 32, PropModeReplace,
@@ -640,12 +1075,27 @@ class LayoutController final : public QObject {
         publishedFlags = flags;
     }
 
-    void timerEvent(QTimerEvent *) override {
+    void timerEvent(QTimerEvent *event) override {
         refresh.stop();
         if (applying) return;
         if (!window || QCoreApplication::closingDown()) { deleteLater(); return; }
-        if (!d && !bind()) return;
-        if (!center || !theAppViewManager || !theCenterDisplay) { deleteLater(); return; }
+        const bool firstPass = !d;
+        if (firstPass || event->timerId() == layoutTimerId) {
+            const bool restoring = wifiResume.restoring();
+            wifiResume.sync(restoring, restoring ? booleanFlag("LINK_wifiUserSelectedEnabled") : -1);
+        }
+        if (firstPass && !bind()) return;
+        QPointer<QObject> guard(this);
+        applying = true;
+        checkUpdatePrompt();
+        if (!guard) return;
+        if (!window || !center || !theAppViewManager || !theCenterDisplay) { deleteLater(); return; }
+        if (!clusterNotifications && clock.elapsed() >= nextNotificationCheck) {
+            clusterNotifications = findClusterNotifications(center);
+            nextNotificationCheck = clock.elapsed() + 1000;
+            if (clusterNotifications)
+                tryObserve(clusterNotifications, "visibleIconIdChanged(QVariant)", 11, Qt::AutoConnection);
+        }
         for (int i = blockers.size()-1; i >= 0; --i) {
             auto *popup = reinterpret_cast<PopupView *>(blockers.at(i).data());
             if (!popup || !popup->isPopupActive()) blockers.removeAt(i);
@@ -665,11 +1115,9 @@ class LayoutController final : public QObject {
                 dismissCamera();
             }
         }
-        auto actions = takeRequests();
+        auto actions = takeRequests(firstPass || event->timerId() == layoutTimerId);
         if (preferencesChanged) readPreferences();
         if (actions.isEmpty()) actions.append(0);
-        QPointer<QObject> guard(this);
-        applying = true;
         for (unsigned requestCode : actions) {
             apply(requestCode);
             if (!guard) return;
@@ -690,7 +1138,8 @@ class LayoutController final : public QObject {
 
     void apply(unsigned requestCode) {
         WindowState s = state();
-        if ((hadForeground && !s.active) || s.gear == Gear::Reverse || s.covered || watchingCamera)
+        if ((hadForeground && !s.active) || s.gear == Gear::Reverse ||
+            (s.covered && !coveredExpand) || watchingCamera)
             touch.cancel();
         hadForeground = s.active;
         // A centered content view is only valid while AllPlay is the allowed,
@@ -698,7 +1147,7 @@ class LayoutController final : public QObject {
         // window before a popup, camera or another app can be drawn below it.
         if (presented && ((s.gear != Gear::Park && s.gear != Gear::Drive) || !s.active || !s.allowed ||
                           s.covered || !camera.isNull())) {
-            restoreContent(s.needsCluster());
+            restoreContent(!policy.sizeFixed() && s.needsCluster());
             if (appWindow()->contentRect().width() > 1180)
                 theCenterDisplay->maximizeAppWindow(name, false);
             s = state();
@@ -708,7 +1157,19 @@ class LayoutController final : public QObject {
             if (!checkOverlayOrder()) s = state();
         }
         const Layout previous = policy.savedLayout();
+        const bool deferred = policy.fullRequestPending();
+        if (pendingWarnings & ~s.warnings) {
+            s.warnings |= pendingWarnings;
+            refreshSoon(); // Recheck the clear and start the configured delay.
+        }
+        pendingWarnings = 0;
         const Action action = policy.update(s, requestCode, clock.elapsed());
+        if (requestCode || deferred != policy.fullRequestPending()) {
+            const char *command = requestCode == ALLPLAY_EXPAND ? "expand" :
+                                  requestCode == ALLPLAY_SHRINK ? "shrink" : "refresh";
+            std::fprintf(stderr, "[AllPlayRequest] command=%s legacyFullRequested=%d present=%d\n",
+                         command, int(policy.fullRequestPending()), int(action == Action::Present));
+        }
         if (previous != policy.savedLayout()) saveLayout();
         if (action == Action::Present) {
             QPointer<QObject> guard(this);
@@ -717,11 +1178,12 @@ class LayoutController final : public QObject {
             s = state();
             if (presented && !s.wide) refreshSoon();
         } else if (action == Action::Shrink || action == Action::Dismiss) {
-            if (s.needsCluster() && action == Action::Shrink)
+            const bool assist = !policy.sizeFixed() && s.needsCluster();
+            if (assist && action == Action::Shrink)
                 std::fprintf(stderr, "AllPlay: %s active, right window\n",
-                             s.driverAlert ? "driver alert" : "park assist");
+                             s.driverAlert() ? "driver alert" : "park assist");
             if (presented) {
-                restoreContent(s.needsCluster());
+                restoreContent(assist);
                 s = state();
             }
         }
@@ -744,16 +1206,33 @@ class LayoutController final : public QObject {
         }
     }
 public:
-    LayoutController(AppWindow *app, DisplayView *content)
+    LayoutController(AppWindow *app, DisplayView *content, std::uintptr_t guiBase)
         : QObject(reinterpret_cast<QObject *>(content)),
           window(reinterpret_cast<QObject *>(app)),
           contentObject(reinterpret_cast<QObject *>(content)), contentView(content),
+          stagedUpdate(guiBase),
+          geofence(guiBase),
+          wifiResume(findWifiResumeMask(guiBase)),
           inputs(installQtCarInputs(contentObject)) {
         clock.start();
-        startTimer(100);
+        layoutTimerId = startTimer(100);
+        refreshSoon();
     }
     ~LayoutController() override {
-        if (!QCoreApplication::closingDown()) restoreCards();
+        stagedUpdate.sync(false);
+        geofence.sync(false);
+        if (!QCoreApplication::closingDown()) {
+            updateSuppression.sync(false);
+            if (hiddenPrompt) {
+                QObject::disconnect(hiddenPrompt, nullptr, this, nullptr);
+                restoreHiddenPrompt();
+            }
+            if (updateButton && center && center.data() == reinterpret_cast<QObject *>(theCenterDisplay)) {
+                QObject::disconnect(updateButton, nullptr, this, nullptr);
+                syncUpdateButton(integerValue(update_prompt::statusIcon), false);
+            }
+            restoreCards();
+        }
         delete requestNotifier;
         if (d) {
             touch.cancel();
@@ -764,6 +1243,6 @@ public:
 };
 } // namespace
 
-void installAllPlayLayout(AppWindow *window, DisplayView *content) {
-    new LayoutController(window, content);
+void installAllPlayLayout(AppWindow *window, DisplayView *content, std::uintptr_t guiBase) {
+    new LayoutController(window, content, guiBase);
 }

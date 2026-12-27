@@ -5,6 +5,12 @@
 #include <X11/Xlib.h>
 #include <stdbool.h>
 #include <string.h>
+#include <time.h>
+
+static inline unsigned long allplay_boot_seconds(void) {
+    struct timespec ts;
+    return clock_gettime(CLOCK_BOOTTIME, &ts) == 0 ? (unsigned long)ts.tv_sec : 0;
+}
 
 // Xlib returns format-32 CARDINALs as native unsigned longs.
 static inline bool allplay_read_cardinals(Display *d, Atom atom, unsigned long *out,
@@ -35,4 +41,14 @@ static inline AllPlayRestoreSettings allplay_read_restore(Display *d, Atom atom)
         settings.seconds = (unsigned)values[1];
     }
     return settings;
+}
+
+static inline bool allplay_read_fixed_size(Display *d, Atom atom) {
+    unsigned long enabled = 0;
+    return allplay_read_cardinals(d, atom, &enabled, 1) && enabled == 1;
+}
+
+static inline bool allplay_read_geofence(Display *d, Atom atom) {
+    unsigned long enabled = 0;
+    return allplay_read_cardinals(d, atom, &enabled, 1) && enabled == 1;
 }
