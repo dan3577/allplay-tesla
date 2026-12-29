@@ -104,7 +104,7 @@ cmake --install build/release --prefix dist/allplay-tesla
 /tmp/allplay-tesla/restart_media.sh
 ```
 
-看到以 `AllPlay supervisor=` 开头的一行，就表示启动成功，应用栏里会出现 AllPlay 图标。
+看到以 `AllPlay service=allplay` 开头的一行，就表示启动成功，应用栏里会出现 AllPlay 图标。
 
 程序放在 `/tmp` 里，对系统目录的改动也是临时的。车机重启后会恢复原状，需要重新部署。配对状态也保存在这个目录里，重新部署后可能要重新配对。
 
@@ -164,7 +164,7 @@ AllPlay 后台服务每次启动时默认开启，可在「AllPlay 设置 → �
 
 **启动脚本报错或没有画面**
 
-查看 `/tmp/allplay-tesla/supervisor.log`。
+查看 `/tmp/allplay-tesla/` 下的 `restart_media.log`、`rootd.log` 和 `media.log`。
 
 **搜索不到 iPhone**
 
@@ -175,8 +175,6 @@ AllPlay 后台服务每次启动时默认开启，可在「AllPlay 设置 → �
 确认设置页里蓝牙和热点都已就绪，没有红字提示，并且 iPhone 的蓝牙和 Wi-Fi 都已打开。仍然不行时，在两边都取消配对，再重新配对。
 
 **怎样更新**
-
-首次升级到使用 `--qtcar-native` 的版本前，先确认旧版 supervisor 已退出。启动脚本会严格核对命令行，无法接管使用旧参数的进程。
 
 把新版的整个目录覆盖到车机上，再运行一次 `restart_media.sh`。各个程序需要配套，不要只替换其中一个。
 
